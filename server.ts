@@ -224,19 +224,19 @@ function buildFormatKeyboard() {
     inline_keyboard: [
       [
         {
-          text: `${isSpace ? '✓ ' : ''}${state.config.prefix} yared nigusse.pdf`,
+          text: `${isSpace ? '✓ ' : ''}${state.config.prefix} Getawu Desie Reta.pdf`,
           callback_data: 'fmt:space',
         },
       ],
       [
         {
-          text: `${isSnake ? '✓ ' : ''}${state.config.prefix.toLowerCase()}_yared_nigusse.pdf`,
+          text: `${isSnake ? '✓ ' : ''}${state.config.prefix.toLowerCase()}_getawu_desie_reta.pdf`,
           callback_data: 'fmt:snake',
         },
       ],
       [
         {
-          text: `${isUnderscoreKeep ? '✓ ' : ''}${state.config.prefix}_yared nigusse.pdf`,
+          text: `${isUnderscoreKeep ? '✓ ' : ''}${state.config.prefix}_Getawu Desie Reta.pdf`,
           callback_data: 'fmt:underscore_keep',
         },
       ],
@@ -285,7 +285,7 @@ function formatWelcomeMessage(): string {
 }
 
 function formatHelpMessage(): string {
-  const exampleOutput = formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+  const exampleOutput = formatEfaydaFilename('Getawu Desie Reta.pdf', state.config);
   const en = [
     'How to use:',
     '1. Send or forward any PDF document.',
@@ -523,7 +523,7 @@ async function applyFormatPreset(preset: string): Promise<string> {
       replaceInnerSpaces: false,
     };
   }
-  return formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+  return formatEfaydaFilename('Getawu Desie Reta.pdf', state.config);
 }
 
 async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
@@ -551,8 +551,8 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
           await sendTextReply(
             chatId,
             localizedText(
-              `የአጻጻፍ ዘይቤ ተቀይሯል።\nምሳሌ: yared nigusse teshome.pdf -> ${sample}`,
-              `Naming style updated.\nExample: yared nigusse teshome.pdf -> ${sample}`
+              `የአጻጻፍ ዘይቤ ተቀይሯል።\nምሳሌ: Getawu Desie Reta.pdf -> ${sample}`,
+              `Naming style updated.\nExample: Getawu Desie Reta.pdf -> ${sample}`
             ),
             undefined,
             buildFormatKeyboard()
@@ -620,7 +620,7 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
       }
       const nextPrefix = sanitizeRawPrefix(nextRaw);
       state.config = { ...state.config, prefix: nextPrefix };
-      const preview = formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+      const preview = formatEfaydaFilename('Getawu Desie Reta.pdf', state.config);
       await sendTextReply(
         message.chat.id,
         localizedText(

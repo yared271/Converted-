@@ -12,8 +12,8 @@ const BOT_COMMANDS = [
   },
   {
     cmd: '/format',
-    en: 'Switches between efayda yared nigusse.pdf and efayda_yared_nigusse.pdf styles.',
-    am: 'በefayda yared nigusse.pdf እና efayda_yared_nigusse.pdf መካከል ይቀይራል።',
+    en: 'Switches between efayda Getawu Desie Reta.pdf and efayda_getawu_desie_reta.pdf styles.',
+    am: 'በefayda Getawu Desie Reta.pdf እና efayda_getawu_desie_reta.pdf መካከል ይቀይራል።',
   },
   {
     cmd: '/prefix <text>',

@@ -13,7 +13,7 @@ interface TelegramPreviewProps {
 
 const PREVIEW_SAMPLES = [
   'wudu lakew weldie.pdf',
-  'yared nigusse teshome.pdf',
+  'Getawu Desie Reta.pdf',
   'Adina Wasie Siyum.pdf',
 ];
 

@@ -24,9 +24,9 @@ interface RenameWorkbenchProps {
 }
 
 const SAMPLE_FILENAMES = [
-  'yared nigusse teshome.pdf',
+  'Getawu Desie Reta.pdf',
   'Adina Wasie Siyum.pdf',
-  'efayda yared nigusse teshome.pdf',
+  'efayda_Getawu Desie Reta.pdf',
 ];
 
 export function RenameWorkbench({
@@ -41,7 +41,7 @@ export function RenameWorkbench({
   fileInputRef,
 }: RenameWorkbenchProps) {
   const t = UI_COPY[lang];
-  const [sampleInput, setSampleInput] = useState('yared nigusse teshome.pdf');
+  const [sampleInput, setSampleInput] = useState('Getawu Desie Reta.pdf');
   const [overrideName, setOverrideName] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
