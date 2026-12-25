@@ -255,7 +255,7 @@ function buildFormatKeyboard() {
 }
 
 function formatWelcomeMessage(): string {
-  const exampleInput = 'yared nigusse teshome.pdf';
+  const exampleInput = 'Getawu Desie Reta.pdf';
   const exampleOutput = formatEfaydaFilename(exampleInput, state.config);
   const am = [
     'እንኳን ወደ eFayda PDF Renamer Bot በደህና መጡ።',

@@ -43,9 +43,9 @@ export interface BotStatusPayload {
 export const DEFAULT_RENAME_CONFIG: RenameConfig = {
   prefix: 'efayda',
   separator: 'underscore',
-  caseMode: 'lower',
+  caseMode: 'preserve',
   stripExistingPrefix: true,
-  replaceInnerSpaces: true,
+  replaceInnerSpaces: false,
   replyLanguage: 'en',
 };
 
