@@ -6,16 +6,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ActivityEntry,
-  BotStatusPayload,
   buildFormatSummary,
   buildSafeAsciiFilename,
   DEFAULT_RENAME_CONFIG,
   formatEfaydaFilename,
   MAX_PDF_BYTES,
-  RenameConfig,
   sanitizeRawPrefix,
   validateConfigUpdate,
+} from './src/shared/filename.ts';
+import type {
+  ActivityEntry,
+  BotStatusPayload,
+  RenameConfig,
 } from './src/shared/filename.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -939,7 +941,11 @@ async function createServer() {
   });
 
   const distDir = path.resolve(__dirname, 'dist');
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'));
+  const isDevRuntime =
+    process.env.npm_lifecycle_event === 'dev' ||
+    process.env.NODE_ENV === 'development' ||
+    process.env.DISABLE_HMR === 'true';
+  const isProd = !isDevRuntime && fs.existsSync(path.join(distDir, 'index.html'));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
