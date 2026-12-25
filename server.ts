@@ -789,6 +789,10 @@ async function createServer() {
   app.use('/api/config', express.json({ limit: '16kb' }));
   app.use('/api/telegram/webhook', express.json({ limit: '1mb' }));
 
+  app.get('/health', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, status: 'up' });
+  });
+
   app.get('/api/status', (_req: Request, res: Response) => {
     res.json(buildStatusPayload());
   });
