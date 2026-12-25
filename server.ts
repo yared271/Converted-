@@ -23,10 +23,19 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function readEnvTrimmed(key: string): string {
+  const raw = (process.env[key] || '').trim();
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
 const PORT = Number(process.env.PORT || 3000);
-const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-const TELEGRAM_MODE_ENV = (process.env.TELEGRAM_MODE || 'polling').trim().toLowerCase();
+const TELEGRAM_TOKEN = readEnvTrimmed('TELEGRAM_BOT_TOKEN');
+const TELEGRAM_WEBHOOK_SECRET = readEnvTrimmed('TELEGRAM_WEBHOOK_SECRET');
+const TELEGRAM_MODE_ENV = readEnvTrimmed('TELEGRAM_MODE').toLowerCase() || 'polling';
+const PUBLIC_APP_URL = (readEnvTrimmed('RENDER_EXTERNAL_URL') || readEnvTrimmed('APP_URL')).replace(/\/+$/, '');
 const MAX_ACTIVITY_ENTRIES = 100;
 const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
 
@@ -667,6 +676,7 @@ async function runPollingLoop(): Promise<void> {
   if (!TELEGRAM_TOKEN || state.mode !== 'polling') return;
   state.running = true;
   state.startedAt = new Date().toISOString();
+  console.log('[eFayda Bot] Mode: polling | Connecting to Telegram API...');
 
   try {
     const me = await callTelegram<TelegramUser>('getMe');
@@ -674,6 +684,7 @@ async function runPollingLoop(): Promise<void> {
       state.connected = false;
       state.running = false;
       state.lastError = me.description || 'Invalid Telegram bot token';
+      console.error(`[eFayda Bot] Failed to connect (getMe): ${state.lastError}`);
       return;
     }
 
@@ -684,10 +695,12 @@ async function runPollingLoop(): Promise<void> {
 
     await callTelegram('deleteWebhook', { drop_pending_updates: false });
     await registerBotCommands();
+    console.log(`[eFayda Bot] Connected as @${state.botUsername || 'unknown'} (polling active)`);
   } catch (err) {
     state.connected = false;
     state.running = false;
     state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
+    console.error(`[eFayda Bot] Connection error: ${state.lastError}`);
     return;
   }
 
@@ -705,10 +718,12 @@ async function runPollingLoop(): Promise<void> {
           state.connected = false;
           state.running = false;
           state.lastError =
-            'Another bot instance is polling with this same token. Stop the other instance or switch to webhook mode.';
+            '409 Conflict: Another bot instance is polling with this same token. Stop the other instance or set TELEGRAM_MODE=webhook.';
+          console.error(`[eFayda Bot] ${state.lastError}`);
           return;
         }
         state.lastError = updates.description || 'Telegram polling failed';
+        console.error(`[eFayda Bot] Polling error: ${state.lastError}`);
         await new Promise((r) => setTimeout(r, backoffMs));
         backoffMs = Math.min(backoffMs * 1.8, 15000);
         continue;
@@ -725,6 +740,7 @@ async function runPollingLoop(): Promise<void> {
     } catch (err) {
       if (state.stopRequested) break;
       state.lastError = err instanceof Error ? err.message : 'Network error during polling';
+      console.error(`[eFayda Bot] Network error during polling: ${state.lastError}`);
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(backoffMs * 1.8, 15000);
     }
@@ -736,25 +752,57 @@ async function initTelegramBot(): Promise<void> {
     state.mode = 'unconfigured';
     state.connected = false;
     state.running = false;
+    console.warn(
+      '[eFayda Bot] TELEGRAM_BOT_TOKEN is not set. Add TELEGRAM_BOT_TOKEN in Render Environment variables and redeploy.'
+    );
     return;
   }
 
   if (TELEGRAM_MODE_ENV === 'webhook') {
     state.mode = 'webhook';
     state.startedAt = new Date().toISOString();
+    console.log('[eFayda Bot] Mode: webhook | Verifying Telegram bot token...');
     try {
       const me = await callTelegram<TelegramUser>('getMe');
-      if (me.ok && me.result) {
-        state.connected = true;
-        state.running = true;
-        state.botUsername = me.result.username || null;
-        state.botFirstName = me.result.first_name || null;
-        await registerBotCommands();
-      } else {
+      if (!me.ok || !me.result) {
+        state.connected = false;
+        state.running = false;
         state.lastError = me.description || 'Unable to verify Telegram bot token';
+        console.error(`[eFayda Bot] Failed to verify token: ${state.lastError}`);
+        return;
       }
+
+      state.botUsername = me.result.username || null;
+      state.botFirstName = me.result.first_name || null;
+      await registerBotCommands();
+
+      if (PUBLIC_APP_URL && /^https:\/\//i.test(PUBLIC_APP_URL)) {
+        const webhookUrl = `${PUBLIC_APP_URL}/api/telegram/webhook`;
+        const hookRes = await callTelegram('setWebhook', {
+          url: webhookUrl,
+          allowed_updates: ['message', 'callback_query'],
+          ...(TELEGRAM_WEBHOOK_SECRET ? { secret_token: TELEGRAM_WEBHOOK_SECRET } : {}),
+        });
+        if (!hookRes.ok) {
+          state.connected = false;
+          state.running = false;
+          state.lastError = hookRes.description || 'Failed to register Telegram webhook';
+          console.error(`[eFayda Bot] setWebhook failed: ${state.lastError}`);
+          return;
+        }
+        console.log(`[eFayda Bot] Connected as @${state.botUsername || 'unknown'} (webhook registered: ${webhookUrl})`);
+      } else {
+        console.warn('[eFayda Bot] Webhook mode active, but no HTTPS RENDER_EXTERNAL_URL/APP_URL was found to auto-register setWebhook.');
+      }
+
+      state.connected = true;
+      state.running = true;
+      state.lastError = null;
     } catch (err) {
+      state.connected = false;
+      state.running = false;
       state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
+      console.error(`[eFayda Bot] Webhook init error: ${state.lastError}`);
     }
     return;
   }
@@ -790,7 +838,15 @@ async function createServer() {
   app.use('/api/telegram/webhook', express.json({ limit: '1mb' }));
 
   app.get('/health', (_req: Request, res: Response) => {
-    res.status(200).json({ ok: true, status: 'up' });
+    res.status(200).json({
+      ok: true,
+      status: 'up',
+      tokenConfigured: Boolean(TELEGRAM_TOKEN),
+      mode: state.mode,
+      botConnected: state.connected,
+      botUsername: state.botUsername,
+      lastError: state.lastError,
+    });
   });
 
   app.get('/api/status', (_req: Request, res: Response) => {
