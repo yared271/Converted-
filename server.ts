@@ -716,11 +716,11 @@ async function runPollingLoop(): Promise<void> {
       if (!updates.ok) {
         if (updates.error_code === 409) {
           state.connected = false;
-          state.running = false;
           state.lastError =
             '409 Conflict: Another bot instance is polling with this same token. Stop the other instance or set TELEGRAM_MODE=webhook.';
-          console.error(`[eFayda Bot] ${state.lastError}`);
-          return;
+          console.error(`[eFayda Bot] ${state.lastError} Retrying in 10s...`);
+          await new Promise((r) => setTimeout(r, 10000));
+          continue;
         }
         state.lastError = updates.description || 'Telegram polling failed';
         console.error(`[eFayda Bot] Polling error: ${state.lastError}`);
