@@ -1,0 +1,971 @@
+import 'dotenv/config';
+import express from 'express';
+import type { Request, Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ActivityEntry,
+  BotStatusPayload,
+  buildFormatSummary,
+  buildSafeAsciiFilename,
+  DEFAULT_RENAME_CONFIG,
+  formatEfaydaFilename,
+  MAX_PDF_BYTES,
+  RenameConfig,
+  sanitizeRawPrefix,
+  validateConfigUpdate,
+} from './src/shared/filename.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+const TELEGRAM_WEBHOOK_SECRET = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+const TELEGRAM_MODE_ENV = (process.env.TELEGRAM_MODE || 'polling').trim().toLowerCase();
+const MAX_ACTIVITY_ENTRIES = 100;
+const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
+
+interface TelegramUser {
+  id: number;
+  is_bot?: boolean;
+  first_name?: string;
+  username?: string;
+}
+
+interface TelegramChat {
+  id: number;
+  type: string;
+  title?: string;
+  username?: string;
+  first_name?: string;
+}
+
+interface TelegramDocument {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+interface TelegramMessage {
+  message_id: number;
+  from?: TelegramUser;
+  chat: TelegramChat;
+  text?: string;
+  caption?: string;
+  document?: TelegramDocument;
+  forward_origin?: Record<string, unknown>;
+  forward_from?: TelegramUser;
+  forward_from_chat?: TelegramChat;
+  forward_sender_name?: string;
+}
+
+interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  message?: TelegramMessage;
+  data?: string;
+}
+
+interface TelegramUpdate {
+  update_id: number;
+  message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}
+
+interface TelegramApiResponse<T> {
+  ok: boolean;
+  result?: T;
+  description?: string;
+  error_code?: number;
+}
+
+interface BotState {
+  config: RenameConfig;
+  recentActivity: ActivityEntry[];
+  totalRenamed: number;
+  telegramRenamed: number;
+  webRenamed: number;
+  connected: boolean;
+  running: boolean;
+  mode: 'polling' | 'webhook' | 'unconfigured';
+  botUsername: string | null;
+  botFirstName: string | null;
+  lastError: string | null;
+  startedAt: string | null;
+  offset: number;
+  stopRequested: boolean;
+}
+
+const state: BotState = {
+  config: { ...DEFAULT_RENAME_CONFIG },
+  recentActivity: [],
+  totalRenamed: 0,
+  telegramRenamed: 0,
+  webRenamed: 0,
+  connected: false,
+  running: false,
+  mode: !TELEGRAM_TOKEN
+    ? 'unconfigured'
+    : TELEGRAM_MODE_ENV === 'webhook'
+      ? 'webhook'
+      : 'polling',
+  botUsername: null,
+  botFirstName: null,
+  lastError: null,
+  startedAt: null,
+  offset: 0,
+  stopRequested: false,
+};
+
+const processedUpdateIds = new Set<number>();
+
+function recordActivity(entry: Omit<ActivityEntry, 'id' | 'timestamp'>): ActivityEntry {
+  const fullEntry: ActivityEntry = {
+    id: crypto.randomUUID(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  state.recentActivity.unshift(fullEntry);
+  if (state.recentActivity.length > MAX_ACTIVITY_ENTRIES) {
+    state.recentActivity.length = MAX_ACTIVITY_ENTRIES;
+  }
+  state.totalRenamed += 1;
+  if (entry.source === 'telegram') {
+    state.telegramRenamed += 1;
+  } else {
+    state.webRenamed += 1;
+  }
+  return fullEntry;
+}
+
+function isPdfBuffer(buffer: Buffer): boolean {
+  if (buffer.length < 5) return false;
+  return buffer.subarray(0, 5).equals(PDF_MAGIC_HEADER);
+}
+
+function buildStatusPayload(): BotStatusPayload {
+  return {
+    tokenConfigured: Boolean(TELEGRAM_TOKEN),
+    mode: state.mode,
+    running: state.running,
+    connected: state.connected,
+    botUsername: state.botUsername,
+    botFirstName: state.botFirstName,
+    lastError: state.lastError,
+    startedAt: state.startedAt,
+    totalRenamed: state.totalRenamed,
+    telegramRenamed: state.telegramRenamed,
+    webRenamed: state.webRenamed,
+    config: { ...state.config },
+    recentActivity: [...state.recentActivity],
+  };
+}
+
+function telegramApiUrl(method: string): string {
+  return `https://api.telegram.org/bot${TELEGRAM_TOKEN}/${method}`;
+}
+
+function telegramFileUrl(filePath: string): string {
+  const safePath = filePath.replace(/^\/+/, '');
+  return `https://api.telegram.org/file/bot${TELEGRAM_TOKEN}/${safePath}`;
+}
+
+async function callTelegram<T>(
+  method: string,
+  body?: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<TelegramApiResponse<T>> {
+  const response = await fetch(telegramApiUrl(method), {
+    method: body ? 'POST' : 'GET',
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal,
+  });
+  const data = (await response.json()) as TelegramApiResponse<T>;
+  return data;
+}
+
+function localizedText(am: string, en: string): string {
+  if (state.config.replyLanguage === 'am') return am;
+  if (state.config.replyLanguage === 'en') return en;
+  return `${en}\n${am}`;
+}
+
+function buildFormatKeyboard() {
+  const isSpace =
+    state.config.separator === 'space' &&
+    state.config.caseMode === 'preserve' &&
+    !state.config.replaceInnerSpaces;
+  const isSnake =
+    state.config.separator === 'underscore' &&
+    state.config.caseMode === 'lower' &&
+    state.config.replaceInnerSpaces;
+  const isUnderscoreKeep =
+    state.config.separator === 'underscore' &&
+    state.config.caseMode === 'preserve' &&
+    !state.config.replaceInnerSpaces;
+
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: `${isSpace ? '✓ ' : ''}${state.config.prefix} yared nigusse.pdf`,
+          callback_data: 'fmt:space',
+        },
+      ],
+      [
+        {
+          text: `${isSnake ? '✓ ' : ''}${state.config.prefix.toLowerCase()}_yared_nigusse.pdf`,
+          callback_data: 'fmt:snake',
+        },
+      ],
+      [
+        {
+          text: `${isUnderscoreKeep ? '✓ ' : ''}${state.config.prefix}_yared nigusse.pdf`,
+          callback_data: 'fmt:underscore_keep',
+        },
+      ],
+      [
+        {
+          text: '📊 Stats · ስታቲስቲክስ',
+          callback_data: 'cmd:stats',
+        },
+        {
+          text: '❓ Help · እርዳታ',
+          callback_data: 'cmd:help',
+        },
+      ],
+    ],
+  };
+}
+
+function formatWelcomeMessage(): string {
+  const exampleInput = 'yared nigusse teshome.pdf';
+  const exampleOutput = formatEfaydaFilename(exampleInput, state.config);
+  const am = [
+    'እንኳን ወደ eFayda PDF Renamer Bot በደህና መጡ።',
+    'ማንኛውንም PDF ፋይል ይላኩልኝ፤ ከስሙ በፊት ' + state.config.prefix + ' ጽፌ ወዲያውኑ እመልስልዎታለሁ።',
+    '',
+    `ምሳሌ: ${exampleInput}`,
+    `ውጤት: ${exampleOutput}`,
+    '',
+    'ከፈለጉ PDF ሲልኩ ከታች (Caption) አዲስ ስም መጻፍ ይችላሉ።',
+    'የአጻጻፍ ዘይቤ ለመቀየር /format ወይም ከታች ያሉትን ቁልፎች ይጠቀሙ።',
+  ].join('\n');
+
+  const en = [
+    'Welcome to eFayda PDF Renamer Bot.',
+    `Send me any PDF file and I will prepend "${state.config.prefix}" to its filename and send it right back.`,
+    '',
+    `Example: ${exampleInput}`,
+    `Result: ${exampleOutput}`,
+    '',
+    'Tip: You can also attach a caption with a custom name when sending a PDF.',
+    'Use /format or the buttons below to switch naming style.',
+  ].join('\n');
+
+  if (state.config.replyLanguage === 'am') return am;
+  if (state.config.replyLanguage === 'en') return en;
+  return `${en}\n\n${am}`;
+}
+
+function formatHelpMessage(): string {
+  const exampleOutput = formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+  const en = [
+    'How to use:',
+    '1. Send or forward any PDF document.',
+    `2. Receive it renamed as: ${exampleOutput}`,
+    '3. Optional: Send a PDF with a caption to override the base name.',
+    '',
+    'Commands:',
+    '/start - Welcome & quick buttons',
+    '/format - Choose naming style (space or underscore)',
+    '/prefix <text> - Change prefix (default: efayda)',
+    '/stats - View renamed PDF count',
+    '/help - Show this guide',
+  ].join('\n');
+
+  const am = [
+    'አጠቃቀም:',
+    '1. ማንኛውንም PDF ፋይል ይላኩ ወይም Forward ያድርጉ።',
+    `2. ስሙ ተስተካክሎ ይመለስልዎታል: ${exampleOutput}`,
+    '3. አማራጭ: PDF ሲልኩ Caption ላይ ስም ጽፈው መላክ ይችላሉ።',
+    '',
+    'ትዕዛዞች:',
+    '/start - መጀመሪያ እና ምርጫ ቁልፎች',
+    '/format - የአጻጻፍ ዘይቤ መቀየሪያ',
+    '/prefix <ቃል> - ከፊት የሚጻፈውን ቃል መቀየሪያ',
+    '/stats - የተቀየሩ PDF ብዛት',
+    '/help - መመሪያ',
+  ].join('\n');
+
+  if (state.config.replyLanguage === 'am') return am;
+  if (state.config.replyLanguage === 'en') return en;
+  return `${en}\n\n${am}`;
+}
+
+function formatStatsMessage(): string {
+  const example = formatEfaydaFilename('Adina Wasie Siyum.pdf', state.config);
+  const en = [
+    'Bot Statistics',
+    `PDFs renamed: ${state.totalRenamed} (Telegram: ${state.telegramRenamed}, Web: ${state.webRenamed})`,
+    `Active format: ${buildFormatSummary(state.config)}`,
+    `Preview: Adina Wasie Siyum.pdf -> ${example}`,
+  ].join('\n');
+
+  const am = [
+    'የቦቱ ስታቲስቲክስ',
+    `የተቀየሩ PDF ፋይሎች: ${state.totalRenamed} (Telegram: ${state.telegramRenamed}, Web: ${state.webRenamed})`,
+    `አሁን ያለው ዘይቤ: ${buildFormatSummary(state.config)}`,
+    `ምሳሌ: Adina Wasie Siyum.pdf -> ${example}`,
+  ].join('\n');
+
+  if (state.config.replyLanguage === 'am') return am;
+  if (state.config.replyLanguage === 'en') return en;
+  return `${en}\n\n${am}`;
+}
+
+async function sendTextReply(
+  chatId: number,
+  text: string,
+  replyToMessageId?: number,
+  replyMarkup?: Record<string, unknown>
+): Promise<void> {
+  await callTelegram('sendMessage', {
+    chat_id: chatId,
+    text,
+    ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
+async function sendRenamedPdfToTelegram(
+  chatId: number,
+  buffer: Buffer,
+  renamedName: string
+): Promise<void> {
+  const formData = new FormData();
+  formData.append('chat_id', String(chatId));
+  const pdfBlob = new Blob([new Uint8Array(buffer)], { type: 'application/pdf' });
+  formData.append('document', pdfBlob, renamedName);
+
+  const response = await fetch(telegramApiUrl('sendDocument'), {
+    method: 'POST',
+    body: formData,
+  });
+  const result = (await response.json()) as TelegramApiResponse<unknown>;
+  if (!result.ok) {
+    throw new Error(result.description || 'Telegram sendDocument failed');
+  }
+}
+
+function getChatLabel(chat: TelegramChat, from?: TelegramUser): string {
+  if (from?.username) return `@${from.username}`;
+  if (chat.username) return `@${chat.username}`;
+  if (from?.first_name) return from.first_name;
+  if (chat.title) return chat.title;
+  return 'Telegram User';
+}
+
+function isUsableCaptionOverride(message: TelegramMessage): boolean {
+  const caption = (message.caption || '').trim();
+  if (!caption) return false;
+
+  const isForwarded = Boolean(
+    message.forward_origin ||
+      message.forward_from ||
+      message.forward_from_chat ||
+      message.forward_sender_name
+  );
+  if (isForwarded) return false;
+
+  if (caption.length > 60 || /[\r\n]/.test(caption)) return false;
+
+  const botCaptionPattern =
+    /(@|https?:\/\/|www\.|t\.me\/|your pdf|pdf is ready|pdf sent|sent successfully|bot\b|balance|etb|time\s*[:·]|size\s*[:·]|የእርስዎ|ዝግጁ|ተልኳል|መጠን|ጊዜ|·)/i;
+  if (botCaptionPattern.test(caption)) return false;
+
+  if (/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(caption)) return false;
+
+  return true;
+}
+
+async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
+  const doc = message.document;
+  if (!doc) return;
+
+  const originalName = (doc.file_name || '').trim() || 'document.pdf';
+  const looksLikePdf =
+    doc.mime_type === 'application/pdf' || /\.pdf$/i.test(originalName);
+
+  if (!looksLikePdf) {
+    await sendTextReply(
+      message.chat.id,
+      localizedText(
+        'እባክዎ የPDF ፋይል (.pdf) ብቻ ይላኩ።',
+        'Please send a PDF file (.pdf) only.'
+      ),
+      message.message_id
+    );
+    return;
+  }
+
+  if (doc.file_size && doc.file_size > MAX_PDF_BYTES) {
+    await sendTextReply(
+      message.chat.id,
+      localizedText(
+        'ይህ PDF ከ20 MB በላይ ነው። እባክዎ ትንሽ ፋይል ይላኩ።',
+        'This PDF exceeds the 20 MB Telegram download limit. Please send a smaller file.'
+      ),
+      message.message_id
+    );
+    return;
+  }
+
+  const startMs = Date.now();
+  const usedCaptionOverride = isUsableCaptionOverride(message);
+  const sourceBaseName = usedCaptionOverride ? (message.caption || '').trim() : originalName;
+  const renamedName = formatEfaydaFilename(sourceBaseName, state.config);
+
+  const fileInfo = await callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
+    file_id: doc.file_id,
+  });
+
+  if (!fileInfo.ok || !fileInfo.result?.file_path) {
+    throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
+  }
+
+  const fileResponse = await fetch(telegramFileUrl(fileInfo.result.file_path));
+  if (!fileResponse.ok) {
+    throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
+  }
+
+  const arrayBuffer = await fileResponse.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  if (buffer.length > MAX_PDF_BYTES) {
+    await sendTextReply(
+      message.chat.id,
+      localizedText(
+        'የፋይሉ መጠን ከ20 MB በላይ ነው።',
+        'File exceeds the 20 MB limit.'
+      ),
+      message.message_id
+    );
+    return;
+  }
+
+  if (!isPdfBuffer(buffer)) {
+    await sendTextReply(
+      message.chat.id,
+      localizedText(
+        'የተላከው ፋይል ትክክለኛ PDF አይደለም።',
+        'The uploaded file is not a valid PDF document.'
+      ),
+      message.message_id
+    );
+    return;
+  }
+
+  await sendRenamedPdfToTelegram(message.chat.id, buffer, renamedName);
+  await sendTextReply(
+    message.chat.id,
+    localizedText('✅ PDF በተሳካ ሁኔታ ተልኳል!', '✅ PDF sent successfully!')
+  );
+
+  recordActivity({
+    source: 'telegram',
+    chatLabel: getChatLabel(message.chat, message.from),
+    originalName,
+    renamedName,
+    sizeBytes: buffer.length,
+    durationMs: Date.now() - startMs,
+    formatSummary: buildFormatSummary(state.config),
+    usedCaptionOverride,
+  });
+}
+
+async function applyFormatPreset(preset: string): Promise<string> {
+  if (preset === 'space') {
+    state.config = {
+      ...state.config,
+      separator: 'space',
+      caseMode: 'preserve',
+      replaceInnerSpaces: false,
+    };
+  } else if (preset === 'snake') {
+    state.config = {
+      ...state.config,
+      separator: 'underscore',
+      caseMode: 'lower',
+      replaceInnerSpaces: true,
+    };
+  } else if (preset === 'underscore_keep') {
+    state.config = {
+      ...state.config,
+      separator: 'underscore',
+      caseMode: 'preserve',
+      replaceInnerSpaces: false,
+    };
+  }
+  return formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+}
+
+async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+  if (processedUpdateIds.has(update.update_id)) return;
+  processedUpdateIds.add(update.update_id);
+  if (processedUpdateIds.size > 1000) {
+    const first = processedUpdateIds.values().next().value;
+    if (first !== undefined) processedUpdateIds.delete(first);
+  }
+
+  try {
+    if (update.callback_query) {
+      const cq = update.callback_query;
+      const data = cq.data || '';
+      const chatId = cq.message?.chat.id;
+
+      if (data.startsWith('fmt:')) {
+        const preset = data.slice(4);
+        const sample = await applyFormatPreset(preset);
+        await callTelegram('answerCallbackQuery', {
+          callback_query_id: cq.id,
+          text: `Updated: ${sample}`,
+        });
+        if (chatId) {
+          await sendTextReply(
+            chatId,
+            localizedText(
+              `የአጻጻፍ ዘይቤ ተቀይሯል።\nምሳሌ: yared nigusse teshome.pdf -> ${sample}`,
+              `Naming style updated.\nExample: yared nigusse teshome.pdf -> ${sample}`
+            ),
+            undefined,
+            buildFormatKeyboard()
+          );
+        }
+        return;
+      }
+
+      if (data === 'cmd:stats') {
+        await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+        if (chatId) await sendTextReply(chatId, formatStatsMessage());
+        return;
+      }
+
+      if (data === 'cmd:help') {
+        await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+        if (chatId) await sendTextReply(chatId, formatHelpMessage());
+        return;
+      }
+
+      await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+      return;
+    }
+
+    const message = update.message;
+    if (!message) return;
+
+    if (message.document) {
+      await handleTelegramDocument(message);
+      return;
+    }
+
+    const rawText = (message.text || '').trim();
+    if (!rawText) return;
+
+    const command = rawText.split(/\s+/)[0].split('@')[0].toLowerCase();
+
+    if (command === '/start') {
+      await sendTextReply(message.chat.id, formatWelcomeMessage(), undefined, buildFormatKeyboard());
+    } else if (command === '/help') {
+      await sendTextReply(message.chat.id, formatHelpMessage());
+    } else if (command === '/stats') {
+      await sendTextReply(message.chat.id, formatStatsMessage());
+    } else if (command === '/format') {
+      await sendTextReply(
+        message.chat.id,
+        localizedText(
+          'የPDF ስም አጻጻፍ ዘይቤ ይምረጡ።',
+          'Choose your preferred PDF naming style:'
+        ),
+        undefined,
+        buildFormatKeyboard()
+      );
+    } else if (command === '/prefix') {
+      const nextRaw = rawText.slice(command.length).replace(/^@\S+/, '').trim();
+      if (!nextRaw) {
+        await sendTextReply(
+          message.chat.id,
+          localizedText(
+            `አሁን ያለው ቅድመ-ቃል: ${state.config.prefix}\nለመቀየር: /prefix efayda`,
+            `Current prefix: ${state.config.prefix}\nTo change: /prefix efayda`
+          )
+        );
+        return;
+      }
+      const nextPrefix = sanitizeRawPrefix(nextRaw);
+      state.config = { ...state.config, prefix: nextPrefix };
+      const preview = formatEfaydaFilename('yared nigusse teshome.pdf', state.config);
+      await sendTextReply(
+        message.chat.id,
+        localizedText(
+          `ቅድመ-ቃል ወደ "${nextPrefix}" ተቀይሯል።\nምሳሌ: ${preview}`,
+          `Prefix updated to "${nextPrefix}".\nExample: ${preview}`
+        )
+      );
+    } else {
+      const preview = formatEfaydaFilename(rawText, state.config);
+      await sendTextReply(
+        message.chat.id,
+        localizedText(
+          `PDF ፋይል ይላኩልኝ። ይህን ስም ቢልኩ ውጤቱ እንዲህ ይሆናል:\n${preview}`,
+          `Send me a PDF document to rename it.\nIf that were a filename, it would become:\n${preview}`
+        )
+      );
+    }
+  } catch (err) {
+    const messageText = err instanceof Error ? err.message : 'Unexpected Telegram handler error';
+    state.lastError = messageText;
+    console.error('[eFayda Bot] Update error:', messageText);
+    const replyChatId = update.message?.chat.id;
+    if (replyChatId) {
+      try {
+        await sendTextReply(
+          replyChatId,
+          localizedText(
+            'PDF ሲስተካከል ችግር ተፈጥሯል። እባክዎ እንደገና ይሞክሩ።',
+            'Something went wrong while processing your PDF. Please try again.'
+          ),
+          update.message?.message_id
+        );
+      } catch {
+        // Ignore secondary reply errors
+      }
+    }
+  }
+}
+
+async function registerBotCommands(): Promise<void> {
+  await callTelegram('setMyCommands', {
+    commands: [
+      { command: 'start', description: 'Welcome and format picker' },
+      { command: 'format', description: 'Switch efayda space or underscore format' },
+      { command: 'prefix', description: 'Change prefix text (default: efayda)' },
+      { command: 'stats', description: 'Show renamed PDF counts' },
+      { command: 'help', description: 'How to use this bot' },
+    ],
+  });
+}
+
+async function runPollingLoop(): Promise<void> {
+  if (!TELEGRAM_TOKEN || state.mode !== 'polling') return;
+  state.running = true;
+  state.startedAt = new Date().toISOString();
+
+  try {
+    const me = await callTelegram<TelegramUser>('getMe');
+    if (!me.ok || !me.result) {
+      state.connected = false;
+      state.running = false;
+      state.lastError = me.description || 'Invalid Telegram bot token';
+      return;
+    }
+
+    state.connected = true;
+    state.botUsername = me.result.username || null;
+    state.botFirstName = me.result.first_name || null;
+    state.lastError = null;
+
+    await callTelegram('deleteWebhook', { drop_pending_updates: false });
+    await registerBotCommands();
+  } catch (err) {
+    state.connected = false;
+    state.running = false;
+    state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
+    return;
+  }
+
+  let backoffMs = 1500;
+  while (!state.stopRequested) {
+    try {
+      const updates = await callTelegram<TelegramUpdate[]>('getUpdates', {
+        offset: state.offset,
+        timeout: 25,
+        allowed_updates: ['message', 'callback_query'],
+      });
+
+      if (!updates.ok) {
+        if (updates.error_code === 409) {
+          state.connected = false;
+          state.running = false;
+          state.lastError =
+            'Another bot instance is polling with this same token. Stop the other instance or switch to webhook mode.';
+          return;
+        }
+        state.lastError = updates.description || 'Telegram polling failed';
+        await new Promise((r) => setTimeout(r, backoffMs));
+        backoffMs = Math.min(backoffMs * 1.8, 15000);
+        continue;
+      }
+
+      backoffMs = 1500;
+      state.connected = true;
+      state.lastError = null;
+
+      for (const update of updates.result || []) {
+        state.offset = Math.max(state.offset, update.update_id + 1);
+        void handleTelegramUpdate(update);
+      }
+    } catch (err) {
+      if (state.stopRequested) break;
+      state.lastError = err instanceof Error ? err.message : 'Network error during polling';
+      await new Promise((r) => setTimeout(r, backoffMs));
+      backoffMs = Math.min(backoffMs * 1.8, 15000);
+    }
+  }
+}
+
+async function initTelegramBot(): Promise<void> {
+  if (!TELEGRAM_TOKEN) {
+    state.mode = 'unconfigured';
+    state.connected = false;
+    state.running = false;
+    return;
+  }
+
+  if (TELEGRAM_MODE_ENV === 'webhook') {
+    state.mode = 'webhook';
+    state.startedAt = new Date().toISOString();
+    try {
+      const me = await callTelegram<TelegramUser>('getMe');
+      if (me.ok && me.result) {
+        state.connected = true;
+        state.running = true;
+        state.botUsername = me.result.username || null;
+        state.botFirstName = me.result.first_name || null;
+        await registerBotCommands();
+      } else {
+        state.lastError = me.description || 'Unable to verify Telegram bot token';
+      }
+    } catch (err) {
+      state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
+    }
+    return;
+  }
+
+  void runPollingLoop();
+}
+
+function isOriginAllowed(req: Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (!host) return true;
+  try {
+    const originHost = new URL(origin).host;
+    return originHost === host;
+  } catch {
+    return false;
+  }
+}
+
+async function createServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  app.use('/api/config', express.json({ limit: '16kb' }));
+  app.use('/api/telegram/webhook', express.json({ limit: '1mb' }));
+
+  app.get('/api/status', (_req: Request, res: Response) => {
+    res.json(buildStatusPayload());
+  });
+
+  app.put('/api/config', (req: Request, res: Response) => {
+    if (!isOriginAllowed(req)) {
+      res.status(403).json({ error: 'Cross-origin config updates are not allowed.' });
+      return;
+    }
+    const validated = validateConfigUpdate(req.body);
+    if (!validated) {
+      res.status(400).json({ error: 'Invalid configuration payload.' });
+      return;
+    }
+    state.config = validated;
+    res.json(buildStatusPayload());
+  });
+
+  app.delete('/api/activity', (req: Request, res: Response) => {
+    if (!isOriginAllowed(req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+    state.recentActivity = [];
+    res.json(buildStatusPayload());
+  });
+
+  app.post('/api/reset', (req: Request, res: Response) => {
+    if (!isOriginAllowed(req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+    state.recentActivity = [];
+    state.totalRenamed = 0;
+    state.telegramRenamed = 0;
+    state.webRenamed = 0;
+    res.json(buildStatusPayload());
+  });
+
+  app.post(
+    '/api/rename',
+    express.raw({ type: 'application/pdf', limit: MAX_PDF_BYTES }),
+    (req: Request, res: Response) => {
+      if (!isOriginAllowed(req)) {
+        res.status(403).json({ error: 'Cross-origin uploads are not allowed.' });
+        return;
+      }
+
+      const startMs = Date.now();
+      const body = req.body as Buffer | undefined;
+      if (!Buffer.isBuffer(body) || body.length === 0) {
+        res.status(400).json({ error: 'Empty PDF payload.' });
+        return;
+      }
+
+      if (!isPdfBuffer(body)) {
+        res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
+        return;
+      }
+
+      const encodedOriginal = String(req.headers['x-original-filename'] || 'document.pdf');
+      const encodedOverride = String(req.headers['x-override-name'] || '');
+
+      let originalName = 'document.pdf';
+      let overrideName = '';
+      try {
+        originalName = decodeURIComponent(encodedOriginal).trim() || 'document.pdf';
+      } catch {
+        originalName = 'document.pdf';
+      }
+      try {
+        overrideName = decodeURIComponent(encodedOverride).trim();
+      } catch {
+        overrideName = '';
+      }
+
+      const baseInput = overrideName.length > 0 ? overrideName : originalName;
+      const renamedName = formatEfaydaFilename(baseInput, state.config);
+      const asciiFallback = buildSafeAsciiFilename(renamedName);
+      const durationMs = Date.now() - startMs;
+
+      recordActivity({
+        source: 'web',
+        chatLabel: 'Web Console',
+        originalName,
+        renamedName,
+        sizeBytes: body.length,
+        durationMs,
+        formatSummary: buildFormatSummary(state.config),
+        usedCaptionOverride: overrideName.length > 0,
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(renamedName)}`
+      );
+      res.setHeader('X-Renamed-Filename', encodeURIComponent(renamedName));
+      res.setHeader('X-Original-Filename', encodeURIComponent(originalName));
+      res.setHeader('X-Process-Duration-Ms', String(durationMs));
+      res.send(body);
+    }
+  );
+
+  app.post('/api/telegram/webhook', (req: Request, res: Response) => {
+    if (!TELEGRAM_TOKEN) {
+      res.status(503).json({ error: 'Bot token is not configured.' });
+      return;
+    }
+
+    if (TELEGRAM_WEBHOOK_SECRET) {
+      const provided = String(req.headers['x-telegram-bot-api-secret-token'] || '');
+      const expectedBuf = Buffer.from(TELEGRAM_WEBHOOK_SECRET);
+      const providedBuf = Buffer.from(provided);
+      if (
+        expectedBuf.length !== providedBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, providedBuf)
+      ) {
+        res.status(401).json({ error: 'Invalid webhook secret.' });
+        return;
+      }
+    }
+
+    const update = req.body as TelegramUpdate | undefined;
+    if (!update || typeof update.update_id !== 'number') {
+      res.status(400).json({ error: 'Invalid Telegram update payload.' });
+      return;
+    }
+
+    res.status(200).json({ ok: true });
+    void handleTelegramUpdate(update);
+  });
+
+  app.post('/api/bot/reconnect', async (req: Request, res: Response) => {
+    if (!isOriginAllowed(req)) {
+      res.status(403).json({ error: 'Cross-origin requests are not allowed.' });
+      return;
+    }
+    if (!TELEGRAM_TOKEN) {
+      res.json(buildStatusPayload());
+      return;
+    }
+    state.stopRequested = false;
+    if (!state.running && state.mode === 'polling') {
+      void runPollingLoop();
+    } else if (state.mode === 'webhook') {
+      await initTelegramBot();
+    }
+    res.json(buildStatusPayload());
+  });
+
+  const distDir = path.resolve(__dirname, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[eFayda Bot] Server listening on port ${PORT}`);
+    void initTelegramBot();
+  });
+
+  const shutdown = () => {
+    state.stopRequested = true;
+    server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+void createServer();

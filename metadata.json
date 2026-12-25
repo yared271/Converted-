@@ -1,0 +1,6 @@
+{
+  "name": "eFayda PDF Renamer Bot",
+  "description": "Telegram bot and web console that automatically prepends efayda to incoming PDF filenames and returns them ready to use.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
