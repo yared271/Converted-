@@ -163,14 +163,20 @@ function isPdfBuffer(buffer: Buffer): boolean {
 
 function isPdfArrayBuffer(data: ArrayBuffer): boolean {
   if (data.byteLength < 5) return false;
-  const view = new Uint8Array(data, 0, 5);
-  return (
-    view[0] === 0x25 &&
-    view[1] === 0x50 &&
-    view[2] === 0x44 &&
-    view[3] === 0x46 &&
-    view[4] === 0x2d
-  );
+  const maxScan = Math.min(data.byteLength, 1024);
+  const view = new Uint8Array(data, 0, maxScan);
+  for (let i = 0; i <= maxScan - 5; i += 1) {
+    if (
+      view[i] === 0x25 &&
+      view[i + 1] === 0x50 &&
+      view[i + 2] === 0x44 &&
+      view[i + 3] === 0x46 &&
+      view[i + 4] === 0x2d
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function buildStatusPayload(): BotStatusPayload {
@@ -393,17 +399,17 @@ async function sendRenamedPdfToTelegram(
 ): Promise<void> {
   const formData = new FormData();
   formData.append('chat_id', String(chatId));
-  formData.append('disable_content_type_detection', 'true');
   const pdfBlob = new Blob([data], { type: 'application/pdf' });
   formData.append('document', pdfBlob, renamedName);
 
   const response = await fetch(telegramApiUrl('sendDocument'), {
     method: 'POST',
     body: formData,
-    signal: AbortSignal.timeout(45000),
+    signal: AbortSignal.timeout(60000),
   });
   const result = (await response.json()) as TelegramApiResponse<unknown>;
   if (!result.ok) {
+    console.error(`[eFayda Bot] sendDocument failed: ${result.error_code ?? response.status} ${result.description || ''}`);
     throw new Error(result.description || 'Telegram sendDocument failed');
   }
 }
@@ -476,6 +482,10 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   const sourceBaseName = usedCaptionOverride ? (message.caption || '').trim() : originalName;
   const renamedName = formatEfaydaFilename(sourceBaseName, state.config);
 
+  console.log(
+    `[eFayda Bot] Incoming PDF: "${originalName}" (${doc.file_size ? Math.round(doc.file_size / 1024) + ' KB' : 'size?'}) -> "${renamedName}"`
+  );
+
   const t0 = Date.now();
   const fileInfo = await withRetry('getFile', () =>
     callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
@@ -485,6 +495,7 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   const tGetFile = Date.now() - t0;
 
   if (!fileInfo.ok || !fileInfo.result?.file_path) {
+    console.error(`[eFayda Bot] getFile failed: ${fileInfo.error_code ?? ''} ${fileInfo.description || ''}`);
     throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
   }
   const resolvedFilePath = fileInfo.result.file_path;
@@ -492,7 +503,7 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   const tDlStart = Date.now();
   const arrayBuffer = await withRetry('downloadPDF', async () => {
     const fileResponse = await fetch(telegramFileUrl(resolvedFilePath), {
-      signal: AbortSignal.timeout(45000),
+      signal: AbortSignal.timeout(60000),
     });
     if (!fileResponse.ok) {
       throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
@@ -502,6 +513,7 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   const tDownload = Date.now() - tDlStart;
 
   if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
+    console.warn(`[eFayda Bot] Rejected oversized PDF: ${arrayBuffer.byteLength} bytes`);
     await sendTextReply(
       message.chat.id,
       localizedText(
@@ -514,6 +526,7 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   }
 
   if (!isPdfArrayBuffer(arrayBuffer)) {
+    console.warn(`[eFayda Bot] Rejected invalid PDF header for "${originalName}" (${arrayBuffer.byteLength} bytes)`);
     await sendTextReply(
       message.chat.id,
       localizedText(
@@ -1121,6 +1134,15 @@ async function createServer() {
       res.status(400).json({ error: 'Invalid Telegram update payload.' });
       return;
     }
+
+    const kind = update.message?.document
+      ? 'document'
+      : update.message?.text
+        ? 'text'
+        : update.callback_query
+          ? 'callback'
+          : 'other';
+    console.log(`[eFayda Bot] Webhook update #${update.update_id} (${kind})`);
 
     res.status(200).json({ ok: true });
     void handleTelegramUpdate(update);
