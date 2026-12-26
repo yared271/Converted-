@@ -109,6 +109,7 @@ interface BotState {
   startedAt: string | null;
   offset: number;
   stopRequested: boolean;
+  lastPollAt: number;
 }
 
 const state: BotState = {
@@ -130,8 +131,10 @@ const state: BotState = {
   startedAt: null,
   offset: 0,
   stopRequested: false,
+  lastPollAt: 0,
 };
 
+let pollingGeneration = 0;
 const processedUpdateIds = new Set<number>();
 
 function recordActivity(entry: Omit<ActivityEntry, 'id' | 'timestamp'>): ActivityEntry {
@@ -156,6 +159,18 @@ function recordActivity(entry: Omit<ActivityEntry, 'id' | 'timestamp'>): Activit
 function isPdfBuffer(buffer: Buffer): boolean {
   if (buffer.length < 5) return false;
   return buffer.subarray(0, 5).equals(PDF_MAGIC_HEADER);
+}
+
+function isPdfArrayBuffer(data: ArrayBuffer): boolean {
+  if (data.byteLength < 5) return false;
+  const view = new Uint8Array(data, 0, 5);
+  return (
+    view[0] === 0x25 &&
+    view[1] === 0x50 &&
+    view[2] === 0x44 &&
+    view[3] === 0x46 &&
+    view[4] === 0x2d
+  );
 }
 
 function buildStatusPayload(): BotStatusPayload {
@@ -188,13 +203,16 @@ function telegramFileUrl(filePath: string): string {
 async function callTelegram<T>(
   method: string,
   body?: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 15000
 ): Promise<TelegramApiResponse<T>> {
   const response = await fetch(telegramApiUrl(method), {
     method: body ? 'POST' : 'GET',
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body
+      ? { 'Content-Type': 'application/json', Connection: 'keep-alive' }
+      : { Connection: 'keep-alive' },
     body: body ? JSON.stringify(body) : undefined,
-    signal,
+    signal: signal ?? AbortSignal.timeout(timeoutMs),
   });
   const data = (await response.json()) as TelegramApiResponse<T>;
   return data;
@@ -356,17 +374,20 @@ async function sendTextReply(
 
 async function sendRenamedPdfToTelegram(
   chatId: number,
-  buffer: Buffer,
+  data: ArrayBuffer,
   renamedName: string
 ): Promise<void> {
   const formData = new FormData();
   formData.append('chat_id', String(chatId));
-  const pdfBlob = new Blob([new Uint8Array(buffer)], { type: 'application/pdf' });
+  formData.append('disable_content_type_detection', 'true');
+  const pdfBlob = new Blob([data], { type: 'application/pdf' });
   formData.append('document', pdfBlob, renamedName);
 
   const response = await fetch(telegramApiUrl('sendDocument'), {
     method: 'POST',
+    headers: { Connection: 'keep-alive' },
     body: formData,
+    signal: AbortSignal.timeout(45000),
   });
   const result = (await response.json()) as TelegramApiResponse<unknown>;
   if (!result.ok) {
@@ -442,23 +463,29 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   const sourceBaseName = usedCaptionOverride ? (message.caption || '').trim() : originalName;
   const renamedName = formatEfaydaFilename(sourceBaseName, state.config);
 
+  const t0 = Date.now();
   const fileInfo = await callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
     file_id: doc.file_id,
   });
+  const tGetFile = Date.now() - t0;
 
   if (!fileInfo.ok || !fileInfo.result?.file_path) {
     throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
   }
 
-  const fileResponse = await fetch(telegramFileUrl(fileInfo.result.file_path));
+  const tDlStart = Date.now();
+  const fileResponse = await fetch(telegramFileUrl(fileInfo.result.file_path), {
+    headers: { Connection: 'keep-alive' },
+    signal: AbortSignal.timeout(45000),
+  });
   if (!fileResponse.ok) {
     throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
   }
 
   const arrayBuffer = await fileResponse.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
+  const tDownload = Date.now() - tDlStart;
 
-  if (buffer.length > MAX_PDF_BYTES) {
+  if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
     await sendTextReply(
       message.chat.id,
       localizedText(
@@ -470,7 +497,7 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
     return;
   }
 
-  if (!isPdfBuffer(buffer)) {
+  if (!isPdfArrayBuffer(arrayBuffer)) {
     await sendTextReply(
       message.chat.id,
       localizedText(
@@ -482,10 +509,20 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
     return;
   }
 
-  await sendRenamedPdfToTelegram(message.chat.id, buffer, renamedName);
-  await sendTextReply(
+  const tUpStart = Date.now();
+  await sendRenamedPdfToTelegram(message.chat.id, arrayBuffer, renamedName);
+  const tUpload = Date.now() - tUpStart;
+  const totalMs = Date.now() - startMs;
+
+  void sendTextReply(
     message.chat.id,
     localizedText('✅ PDF በተሳካ ሁኔታ ተልኳል!', '✅ PDF sent successfully!')
+  ).catch((err) => {
+    console.error('[eFayda Bot] Confirmation reply error:', err instanceof Error ? err.message : err);
+  });
+
+  console.log(
+    `[eFayda Bot] Renamed (${Math.round(arrayBuffer.byteLength / 1024)} KB) in ${totalMs}ms [getFile=${tGetFile}ms dl=${tDownload}ms up=${tUpload}ms]`
   );
 
   recordActivity({
@@ -493,8 +530,8 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
     chatLabel: getChatLabel(message.chat, message.from),
     originalName,
     renamedName,
-    sizeBytes: buffer.length,
-    durationMs: Date.now() - startMs,
+    sizeBytes: arrayBuffer.byteLength,
+    durationMs: totalMs,
     formatSummary: buildFormatSummary(state.config),
     usedCaptionOverride,
   });
@@ -674,44 +711,66 @@ async function registerBotCommands(): Promise<void> {
 
 async function runPollingLoop(): Promise<void> {
   if (!TELEGRAM_TOKEN || state.mode !== 'polling') return;
+  const myGen = ++pollingGeneration;
   state.running = true;
   state.startedAt = new Date().toISOString();
-  console.log('[eFayda Bot] Mode: polling | Connecting to Telegram API...');
+  state.lastPollAt = Date.now();
+  console.log(`[eFayda Bot] Mode: polling (gen ${myGen}) | Connecting to Telegram API...`);
 
-  try {
-    const me = await callTelegram<TelegramUser>('getMe');
-    if (!me.ok || !me.result) {
+  let initialized = false;
+  let initBackoffMs = 3000;
+  while (!initialized && !state.stopRequested && myGen === pollingGeneration) {
+    state.lastPollAt = Date.now();
+    try {
+      const me = await callTelegram<TelegramUser>('getMe', undefined, undefined, 15000);
+      if (!me.ok || !me.result) {
+        state.connected = false;
+        state.lastError = me.description || 'Invalid Telegram bot token';
+        console.error(`[eFayda Bot] Failed to connect (getMe): ${state.lastError}`);
+        if (me.error_code === 401 || me.error_code === 404) {
+          state.running = false;
+          return;
+        }
+        await new Promise((r) => setTimeout(r, initBackoffMs));
+        initBackoffMs = Math.min(initBackoffMs * 1.8, 30000);
+        continue;
+      }
+
+      state.connected = true;
+      state.botUsername = me.result.username || null;
+      state.botFirstName = me.result.first_name || null;
+      state.lastError = null;
+
+      await callTelegram('deleteWebhook', { drop_pending_updates: false }, undefined, 15000);
+      await registerBotCommands();
+      initialized = true;
+      console.log(`[eFayda Bot] Connected as @${state.botUsername || 'unknown'} (polling active)`);
+    } catch (err) {
       state.connected = false;
-      state.running = false;
-      state.lastError = me.description || 'Invalid Telegram bot token';
-      console.error(`[eFayda Bot] Failed to connect (getMe): ${state.lastError}`);
-      return;
+      state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
+      console.error(`[eFayda Bot] Connection error: ${state.lastError}. Retrying...`);
+      await new Promise((r) => setTimeout(r, initBackoffMs));
+      initBackoffMs = Math.min(initBackoffMs * 1.8, 30000);
     }
-
-    state.connected = true;
-    state.botUsername = me.result.username || null;
-    state.botFirstName = me.result.first_name || null;
-    state.lastError = null;
-
-    await callTelegram('deleteWebhook', { drop_pending_updates: false });
-    await registerBotCommands();
-    console.log(`[eFayda Bot] Connected as @${state.botUsername || 'unknown'} (polling active)`);
-  } catch (err) {
-    state.connected = false;
-    state.running = false;
-    state.lastError = err instanceof Error ? err.message : 'Unable to reach Telegram API';
-    console.error(`[eFayda Bot] Connection error: ${state.lastError}`);
-    return;
   }
 
   let backoffMs = 1500;
-  while (!state.stopRequested) {
+  while (!state.stopRequested && myGen === pollingGeneration) {
+    state.lastPollAt = Date.now();
     try {
-      const updates = await callTelegram<TelegramUpdate[]>('getUpdates', {
-        offset: state.offset,
-        timeout: 25,
-        allowed_updates: ['message', 'callback_query'],
-      });
+      const updates = await callTelegram<TelegramUpdate[]>(
+        'getUpdates',
+        {
+          offset: state.offset,
+          timeout: 25,
+          allowed_updates: ['message', 'callback_query'],
+        },
+        undefined,
+        35000
+      );
+
+      state.lastPollAt = Date.now();
+      if (myGen !== pollingGeneration || state.stopRequested) break;
 
       if (!updates.ok) {
         if (updates.error_code === 409) {
@@ -738,12 +797,26 @@ async function runPollingLoop(): Promise<void> {
         void handleTelegramUpdate(update);
       }
     } catch (err) {
-      if (state.stopRequested) break;
+      if (state.stopRequested || myGen !== pollingGeneration) break;
+      state.lastPollAt = Date.now();
       state.lastError = err instanceof Error ? err.message : 'Network error during polling';
       console.error(`[eFayda Bot] Network error during polling: ${state.lastError}`);
       await new Promise((r) => setTimeout(r, backoffMs));
       backoffMs = Math.min(backoffMs * 1.8, 15000);
     }
+  }
+
+  if (myGen === pollingGeneration) {
+    state.running = false;
+  }
+}
+
+function ensurePollingHealthy(reason: string): void {
+  if (!TELEGRAM_TOKEN || state.mode !== 'polling' || state.stopRequested) return;
+  const staleMs = state.lastPollAt > 0 ? Date.now() - state.lastPollAt : Infinity;
+  if (!state.running || staleMs > 75000) {
+    console.warn(`[eFayda Bot] Watchdog restarting polling (${reason}, stale=${Math.round(staleMs / 1000)}s)`);
+    void runPollingLoop();
   }
 }
 
@@ -838,6 +911,9 @@ async function createServer() {
   app.use('/api/telegram/webhook', express.json({ limit: '1mb' }));
 
   app.get('/health', (_req: Request, res: Response) => {
+    ensurePollingHealthy('health-check');
+    const lastPollAgeSec =
+      state.lastPollAt > 0 ? Math.max(0, Math.round((Date.now() - state.lastPollAt) / 1000)) : null;
     res.status(200).json({
       ok: true,
       status: 'up',
@@ -845,6 +921,7 @@ async function createServer() {
       mode: state.mode,
       botConnected: state.connected,
       botUsername: state.botUsername,
+      lastPollAgeSec,
       lastError: state.lastError,
     });
   });
@@ -1021,13 +1098,17 @@ async function createServer() {
     });
   }
 
+  let watchdogTimer: ReturnType<typeof setInterval> | null = null;
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[eFayda Bot] Server listening on port ${PORT}`);
     void initTelegramBot();
+    watchdogTimer = setInterval(() => ensurePollingHealthy('interval'), 30000);
+    watchdogTimer.unref();
   });
 
   const shutdown = () => {
     state.stopRequested = true;
+    if (watchdogTimer) clearInterval(watchdogTimer);
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
