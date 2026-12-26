@@ -36,8 +36,16 @@ const TELEGRAM_TOKEN = readEnvTrimmed('TELEGRAM_BOT_TOKEN');
 const TELEGRAM_WEBHOOK_SECRET = readEnvTrimmed('TELEGRAM_WEBHOOK_SECRET');
 const TELEGRAM_MODE_ENV = readEnvTrimmed('TELEGRAM_MODE').toLowerCase() || 'polling';
 const PUBLIC_APP_URL = (readEnvTrimmed('RENDER_EXTERNAL_URL') || readEnvTrimmed('APP_URL')).replace(/\/+$/, '');
+const IS_DEV_RUNTIME =
+  process.env.npm_lifecycle_event === 'dev' ||
+  process.env.NODE_ENV === 'development' ||
+  process.env.DISABLE_HMR === 'true';
+const TELEGRAM_PAUSED_IN_DEV =
+  IS_DEV_RUNTIME && readEnvTrimmed('ENABLE_TELEGRAM_IN_DEV').toLowerCase() !== 'true';
 const MAX_ACTIVITY_ENTRIES = 100;
 const PDF_MAGIC_HEADER = Buffer.from('%PDF-');
+const FILE_PATH_CACHE_TTL_MS = 45 * 60 * 1000;
+const filePathCache = new Map<string, { filePath: string; expiresAt: number }>();
 
 interface TelegramUser {
   id: number;
@@ -56,6 +64,7 @@ interface TelegramChat {
 
 interface TelegramDocument {
   file_id: string;
+  file_unique_id?: string;
   file_name?: string;
   mime_type?: string;
   file_size?: number;
@@ -486,19 +495,37 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
     `[eFayda Bot] Incoming PDF: "${originalName}" (${doc.file_size ? Math.round(doc.file_size / 1024) + ' KB' : 'size?'}) -> "${renamedName}"`
   );
 
-  const t0 = Date.now();
-  const fileInfo = await withRetry('getFile', () =>
-    callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
-      file_id: doc.file_id,
-    })
-  );
-  const tGetFile = Date.now() - t0;
+  const cacheKey = doc.file_unique_id || '';
+  const cachedEntry = cacheKey ? filePathCache.get(cacheKey) : undefined;
+  let resolvedFilePath =
+    cachedEntry && cachedEntry.expiresAt > Date.now() ? cachedEntry.filePath : '';
+  let tGetFile = 0;
 
-  if (!fileInfo.ok || !fileInfo.result?.file_path) {
-    console.error(`[eFayda Bot] getFile failed: ${fileInfo.error_code ?? ''} ${fileInfo.description || ''}`);
-    throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
+  if (!resolvedFilePath) {
+    const t0 = Date.now();
+    const fileInfo = await withRetry('getFile', () =>
+      callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
+        file_id: doc.file_id,
+      })
+    );
+    tGetFile = Date.now() - t0;
+
+    if (!fileInfo.ok || !fileInfo.result?.file_path) {
+      console.error(`[eFayda Bot] getFile failed: ${fileInfo.error_code ?? ''} ${fileInfo.description || ''}`);
+      throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
+    }
+    resolvedFilePath = fileInfo.result.file_path;
+    if (cacheKey) {
+      filePathCache.set(cacheKey, {
+        filePath: resolvedFilePath,
+        expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
+      });
+      if (filePathCache.size > 500) {
+        const oldest = filePathCache.keys().next().value;
+        if (oldest !== undefined) filePathCache.delete(oldest);
+      }
+    }
   }
-  const resolvedFilePath = fileInfo.result.file_path;
 
   const tDlStart = Date.now();
   const arrayBuffer = await withRetry('downloadPDF', async () => {
@@ -506,6 +533,21 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
       signal: AbortSignal.timeout(60000),
     });
     if (!fileResponse.ok) {
+      if (fileResponse.status === 404 && cacheKey) {
+        filePathCache.delete(cacheKey);
+        const fresh = await callTelegram<{ file_path?: string }>('getFile', { file_id: doc.file_id });
+        if (fresh.ok && fresh.result?.file_path) {
+          resolvedFilePath = fresh.result.file_path;
+          filePathCache.set(cacheKey, {
+            filePath: resolvedFilePath,
+            expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
+          });
+          const retryRes = await fetch(telegramFileUrl(resolvedFilePath), {
+            signal: AbortSignal.timeout(60000),
+          });
+          if (retryRes.ok) return retryRes.arrayBuffer();
+        }
+      }
       throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
     }
     return fileResponse.arrayBuffer();
@@ -855,28 +897,33 @@ async function ensureWebhookHealthy(): Promise<void> {
   ) {
     return;
   }
-  if (Date.now() - lastWebhookCheckAt < 5 * 60 * 1000) return;
+  if (Date.now() - lastWebhookCheckAt < 60 * 1000) return;
 
   webhookCheckInFlight = true;
   lastWebhookCheckAt = Date.now();
   try {
     const expectedUrl = `${PUBLIC_APP_URL}/api/telegram/webhook`;
     const info = await callTelegram<{ url?: string; last_error_message?: string }>('getWebhookInfo');
-    if (info.ok && info.result && info.result.url !== expectedUrl) {
-      console.warn(
-        `[eFayda Bot] Webhook URL drifted (${info.result.url || 'empty'}). Re-registering ${expectedUrl}...`
-      );
-      const hookRes = await callTelegram('setWebhook', {
-        url: expectedUrl,
-        allowed_updates: ['message', 'callback_query'],
-        ...(TELEGRAM_WEBHOOK_SECRET ? { secret_token: TELEGRAM_WEBHOOK_SECRET } : {}),
-      });
-      if (hookRes.ok) {
-        state.connected = true;
-        state.lastError = null;
-        console.log(`[eFayda Bot] Webhook restored: ${expectedUrl}`);
-      } else {
-        state.lastError = hookRes.description || 'Failed to restore webhook';
+    if (info.ok && info.result) {
+      if (info.result.last_error_message && info.result.url === expectedUrl) {
+        console.warn(`[eFayda Bot] Telegram webhook delivery error: ${info.result.last_error_message}`);
+      }
+      if (info.result.url !== expectedUrl) {
+        console.warn(
+          `[eFayda Bot] Webhook URL drifted (${info.result.url || 'DELETED by another polling instance?'}). Re-registering ${expectedUrl}...`
+        );
+        const hookRes = await callTelegram('setWebhook', {
+          url: expectedUrl,
+          allowed_updates: ['message', 'callback_query'],
+          ...(TELEGRAM_WEBHOOK_SECRET ? { secret_token: TELEGRAM_WEBHOOK_SECRET } : {}),
+        });
+        if (hookRes.ok) {
+          state.connected = true;
+          state.lastError = null;
+          console.log(`[eFayda Bot] Webhook restored: ${expectedUrl}`);
+        } else {
+          state.lastError = hookRes.description || 'Failed to restore webhook';
+        }
       }
     }
   } catch (err) {
@@ -887,7 +934,7 @@ async function ensureWebhookHealthy(): Promise<void> {
 }
 
 function ensurePollingHealthy(reason: string): void {
-  if (!TELEGRAM_TOKEN || state.stopRequested) return;
+  if (!TELEGRAM_TOKEN || TELEGRAM_PAUSED_IN_DEV || state.stopRequested) return;
   if (state.mode === 'webhook') {
     void ensureWebhookHealthy();
     return;
@@ -901,6 +948,17 @@ function ensurePollingHealthy(reason: string): void {
 }
 
 async function initTelegramBot(): Promise<void> {
+  if (TELEGRAM_PAUSED_IN_DEV) {
+    state.mode = 'unconfigured';
+    state.connected = false;
+    state.running = false;
+    state.lastError = null;
+    console.log(
+      '[eFayda Bot] Telegram bot is disabled in AI Studio preview so your Render deployment runs without conflict.'
+    );
+    return;
+  }
+
   if (!TELEGRAM_TOKEN) {
     state.mode = 'unconfigured';
     state.connected = false;
@@ -1167,11 +1225,7 @@ async function createServer() {
   });
 
   const distDir = path.resolve(__dirname, 'dist');
-  const isDevRuntime =
-    process.env.npm_lifecycle_event === 'dev' ||
-    process.env.NODE_ENV === 'development' ||
-    process.env.DISABLE_HMR === 'true';
-  const isProd = !isDevRuntime && fs.existsSync(path.join(distDir, 'index.html'));
+  const isProd = !IS_DEV_RUNTIME && fs.existsSync(path.join(distDir, 'index.html'));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
