@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
 import crypto from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +20,8 @@ import type {
   BotStatusPayload,
   RenameConfig,
 } from './src/shared/filename.ts';
+
+dns.setDefaultResultOrder('ipv4first');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -144,6 +147,7 @@ const state: BotState = {
 };
 
 let pollingGeneration = 0;
+let activePdfTransfers = 0;
 const processedUpdateIds = new Set<number>();
 
 function recordActivity(entry: Omit<ActivityEntry, 'id' | 'timestamp'>): ActivityEntry {
@@ -235,7 +239,7 @@ async function callTelegram<T>(
   method: string,
   body?: Record<string, unknown>,
   signal?: AbortSignal,
-  timeoutMs = 15000
+  timeoutMs = 25000
 ): Promise<TelegramApiResponse<T>> {
   const response = await fetch(telegramApiUrl(method), {
     method: body ? 'POST' : 'GET',
@@ -245,6 +249,20 @@ async function callTelegram<T>(
   });
   const data = (await response.json()) as TelegramApiResponse<T>;
   return data;
+}
+
+function safeAnswerCallback(callbackQueryId: string, text?: string): void {
+  void callTelegram(
+    'answerCallbackQuery',
+    {
+      callback_query_id: callbackQueryId,
+      ...(text ? { text } : {}),
+    },
+    undefined,
+    10000
+  ).catch((err) => {
+    console.warn('[eFayda Bot] callback ack skipped:', err instanceof Error ? err.message : err);
+  });
 }
 
 function localizedText(am: string, en: string): string {
@@ -500,91 +518,99 @@ async function handleTelegramDocument(message: TelegramMessage): Promise<void> {
   let resolvedFilePath =
     cachedEntry && cachedEntry.expiresAt > Date.now() ? cachedEntry.filePath : '';
   let tGetFile = 0;
+  let tDownload = 0;
+  let tUpload = 0;
+  let arrayBuffer: ArrayBuffer;
 
-  if (!resolvedFilePath) {
-    const t0 = Date.now();
-    const fileInfo = await withRetry('getFile', () =>
-      callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
-        file_id: doc.file_id,
-      })
-    );
-    tGetFile = Date.now() - t0;
+  activePdfTransfers += 1;
+  try {
+    if (!resolvedFilePath) {
+      const t0 = Date.now();
+      const fileInfo = await withRetry('getFile', () =>
+        callTelegram<{ file_path?: string; file_size?: number }>('getFile', {
+          file_id: doc.file_id,
+        })
+      );
+      tGetFile = Date.now() - t0;
 
-    if (!fileInfo.ok || !fileInfo.result?.file_path) {
-      console.error(`[eFayda Bot] getFile failed: ${fileInfo.error_code ?? ''} ${fileInfo.description || ''}`);
-      throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
-    }
-    resolvedFilePath = fileInfo.result.file_path;
-    if (cacheKey) {
-      filePathCache.set(cacheKey, {
-        filePath: resolvedFilePath,
-        expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
-      });
-      if (filePathCache.size > 500) {
-        const oldest = filePathCache.keys().next().value;
-        if (oldest !== undefined) filePathCache.delete(oldest);
+      if (!fileInfo.ok || !fileInfo.result?.file_path) {
+        console.error(`[eFayda Bot] getFile failed: ${fileInfo.error_code ?? ''} ${fileInfo.description || ''}`);
+        throw new Error(fileInfo.description || 'Could not resolve Telegram file path');
       }
-    }
-  }
-
-  const tDlStart = Date.now();
-  const arrayBuffer = await withRetry('downloadPDF', async () => {
-    const fileResponse = await fetch(telegramFileUrl(resolvedFilePath), {
-      signal: AbortSignal.timeout(60000),
-    });
-    if (!fileResponse.ok) {
-      if (fileResponse.status === 404 && cacheKey) {
-        filePathCache.delete(cacheKey);
-        const fresh = await callTelegram<{ file_path?: string }>('getFile', { file_id: doc.file_id });
-        if (fresh.ok && fresh.result?.file_path) {
-          resolvedFilePath = fresh.result.file_path;
-          filePathCache.set(cacheKey, {
-            filePath: resolvedFilePath,
-            expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
-          });
-          const retryRes = await fetch(telegramFileUrl(resolvedFilePath), {
-            signal: AbortSignal.timeout(60000),
-          });
-          if (retryRes.ok) return retryRes.arrayBuffer();
+      resolvedFilePath = fileInfo.result.file_path;
+      if (cacheKey) {
+        filePathCache.set(cacheKey, {
+          filePath: resolvedFilePath,
+          expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
+        });
+        if (filePathCache.size > 500) {
+          const oldest = filePathCache.keys().next().value;
+          if (oldest !== undefined) filePathCache.delete(oldest);
         }
       }
-      throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
     }
-    return fileResponse.arrayBuffer();
-  });
-  const tDownload = Date.now() - tDlStart;
 
-  if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
-    console.warn(`[eFayda Bot] Rejected oversized PDF: ${arrayBuffer.byteLength} bytes`);
-    await sendTextReply(
-      message.chat.id,
-      localizedText(
-        'የፋይሉ መጠን ከ20 MB በላይ ነው።',
-        'File exceeds the 20 MB limit.'
-      ),
-      message.message_id
+    const tDlStart = Date.now();
+    arrayBuffer = await withRetry('downloadPDF', async () => {
+      const fileResponse = await fetch(telegramFileUrl(resolvedFilePath), {
+        signal: AbortSignal.timeout(60000),
+      });
+      if (!fileResponse.ok) {
+        if (fileResponse.status === 404 && cacheKey) {
+          filePathCache.delete(cacheKey);
+          const fresh = await callTelegram<{ file_path?: string }>('getFile', { file_id: doc.file_id });
+          if (fresh.ok && fresh.result?.file_path) {
+            resolvedFilePath = fresh.result.file_path;
+            filePathCache.set(cacheKey, {
+              filePath: resolvedFilePath,
+              expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
+            });
+            const retryRes = await fetch(telegramFileUrl(resolvedFilePath), {
+              signal: AbortSignal.timeout(60000),
+            });
+            if (retryRes.ok) return retryRes.arrayBuffer();
+          }
+        }
+        throw new Error(`Failed to download PDF from Telegram (${fileResponse.status})`);
+      }
+      return fileResponse.arrayBuffer();
+    });
+    tDownload = Date.now() - tDlStart;
+
+    if (arrayBuffer.byteLength > MAX_PDF_BYTES) {
+      console.warn(`[eFayda Bot] Rejected oversized PDF: ${arrayBuffer.byteLength} bytes`);
+      await sendTextReply(
+        message.chat.id,
+        localizedText(
+          'የፋይሉ መጠን ከ20 MB በላይ ነው።',
+          'File exceeds the 20 MB limit.'
+        ),
+        message.message_id
+      );
+      return;
+    }
+
+    if (!isPdfArrayBuffer(arrayBuffer)) {
+      console.warn(`[eFayda Bot] Rejected invalid PDF header for "${originalName}" (${arrayBuffer.byteLength} bytes)`);
+      await sendTextReply(
+        message.chat.id,
+        localizedText(
+          'የተላከው ፋይል ትክክለኛ PDF አይደለም።',
+          'The uploaded file is not a valid PDF document.'
+        ),
+        message.message_id
+      );
+      return;
+    }
+
+    const tUpStart = Date.now();
+    await withRetry('sendDocument', () =>
+      sendRenamedPdfToTelegram(message.chat.id, arrayBuffer, renamedName)
     );
-    return;
+    tUpload = Date.now() - tUpStart;
+  } finally {
+    activePdfTransfers = Math.max(0, activePdfTransfers - 1);
   }
-
-  if (!isPdfArrayBuffer(arrayBuffer)) {
-    console.warn(`[eFayda Bot] Rejected invalid PDF header for "${originalName}" (${arrayBuffer.byteLength} bytes)`);
-    await sendTextReply(
-      message.chat.id,
-      localizedText(
-        'የተላከው ፋይል ትክክለኛ PDF አይደለም።',
-        'The uploaded file is not a valid PDF document.'
-      ),
-      message.message_id
-    );
-    return;
-  }
-
-  const tUpStart = Date.now();
-  await withRetry('sendDocument', () =>
-    sendRenamedPdfToTelegram(message.chat.id, arrayBuffer, renamedName)
-  );
-  const tUpload = Date.now() - tUpStart;
   const totalMs = Date.now() - startMs;
 
   void sendTextReply(
@@ -653,10 +679,7 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
       if (data.startsWith('fmt:')) {
         const preset = data.slice(4);
         const sample = await applyFormatPreset(preset);
-        await callTelegram('answerCallbackQuery', {
-          callback_query_id: cq.id,
-          text: `Updated: ${sample}`,
-        });
+        safeAnswerCallback(cq.id, `Updated: ${sample}`);
         if (chatId) {
           await sendTextReply(
             chatId,
@@ -672,18 +695,18 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
       }
 
       if (data === 'cmd:stats') {
-        await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+        safeAnswerCallback(cq.id);
         if (chatId) await sendTextReply(chatId, formatStatsMessage());
         return;
       }
 
       if (data === 'cmd:help') {
-        await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+        safeAnswerCallback(cq.id);
         if (chatId) await sendTextReply(chatId, formatHelpMessage());
         return;
       }
 
-      await callTelegram('answerCallbackQuery', { callback_query_id: cq.id });
+      safeAnswerCallback(cq.id);
       return;
     }
 
@@ -893,7 +916,8 @@ async function ensureWebhookHealthy(): Promise<void> {
     state.mode !== 'webhook' ||
     !PUBLIC_APP_URL ||
     !/^https:\/\//i.test(PUBLIC_APP_URL) ||
-    webhookCheckInFlight
+    webhookCheckInFlight ||
+    activePdfTransfers > 0
   ) {
     return;
   }
