@@ -110,6 +110,12 @@ export function formatEfaydaFilename(rawName: string, config: RenameConfig): str
     }
   }
 
+  // Strip trailing numeric IDs appended by bots such as @pdf_downloader_fayda_bot (e.g. Name-405341598635)
+  const withoutTrailingId = base.replace(/(?:[\s_-]+\d{6,})+(?:\s*\(\d+\))?$/, '').trim();
+  if (withoutTrailingId && /[a-zA-Z\u1200-\u137F]/.test(withoutTrailingId)) {
+    base = withoutTrailingId;
+  }
+
   if (config.replaceInnerSpaces && (config.separator === 'underscore' || config.separator === 'hyphen')) {
     const innerPattern = config.separator === 'underscore' ? /[\s_-]+/g : /[\s_-]+/g;
     base = base.replace(innerPattern, sep).replace(new RegExp(`^${escapeRegExp(sep)}+|${escapeRegExp(sep)}+$`, 'g'), '');

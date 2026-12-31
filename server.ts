@@ -464,7 +464,7 @@ function isUsableCaptionOverride(message: TelegramMessage): boolean {
   if (caption.length > 60 || /[\r\n]/.test(caption)) return false;
 
   const botCaptionPattern =
-    /(@|https?:\/\/|www\.|t\.me\/|your pdf|pdf is ready|pdf sent|sent successfully|bot\b|balance|etb|time\s*[:·]|size\s*[:·]|የእርስዎ|ዝግጁ|ተልኳል|መጠን|ጊዜ|·)/i;
+    /(@|https?:\/\/|www\.|t\.me\/|powered\s*by|your pdf|pdf is ready|pdf sent|sent successfully|bot\b|balance|etb|time\s*[:·]|size\s*[:·]|የእርስዎ|ዝግጁ|ተልኳል|መጠን|ጊዜ|·)/i;
   if (botCaptionPattern.test(caption)) return false;
 
   if (/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(caption)) return false;
